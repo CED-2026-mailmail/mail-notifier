@@ -1,0 +1,30 @@
+# ===== 비밀값 =====
+.env
+*.env
+secrets.h
+*-firebase-adminsdk-*.json
+*service-account*.json
+*serviceAccount*.json
+*.pem
+*.key
+
+# ===== 빌드·배포 산출물 =====
+*.zip
+build/
+dist/
+
+# ===== Python =====
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# ===== 대시보드 =====
+node_modules/
+db.sqlite3
+
+# ===== IDE·OS =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
