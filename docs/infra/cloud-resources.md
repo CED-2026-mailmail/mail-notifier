@@ -1,0 +1,18 @@
+# 클라우드 리소스 현황
+
+## 현재 리소스
+| 서비스 | 리소스 | 주요 설정 | 비고 |
+| --- | --- | --- | --- |
+| Namecheap | mail-notifier.me | 만료일 2027-10-08, 자동 갱신 꺼짐, WHOIS 보호 | 소유자: 박강현, GitHub 학생 팩 |
+| Namecheap DNS | mg 서브도메인 | TXT(SPF), TXT(DKIM), MX mxa/mxb.mailgun.org 우선순위 10 | |
+| Mailgun | mg.mail-notifier.me (US) | Free 플랜, Route: inbound@ → Forward(웹훅) + Stop, Store 없음 | |
+| AWS 계정 | 새 환경(프로젝트 방식) | 리전 ap-southeast-2(시드니) 고정, 무료 플랜 | 팀원은 AWS Settings → Team 초대 |
+| Lambda | mail-notifier-inbound-webhook | Python 3.14, arm64, 128MB, timeout 10s | 환경변수 WEBHOOK_SECRET, MAILGUN_SIGNING_KEY (값 비공개) |
+| API Gateway | mail-notifier-api (HTTP API) | POST /inbound, $default 자동 배포, rate 5 / burst 10 | API ID: w8ipkuz1zi|
+| CloudWatch | Lambda·API Gateway 로그 그룹 | 보존 2주 | |
+| Gmail | 프로젝트용 계정 | inbound@mg.mail-notifier.me로 전달, 사본 보관 | |
+
+## 변경 이력 (최신순)
+| 날짜 | 변경자 | 대상 | 변경 내용 | 이슈/PR |
+| --- | --- | --- | --- | --- |
+| 2026-10-26 | 박강현 | 1단계 전체 | 도메인·Mailgun·Lambda·API Gateway·Gmail 전달 최초 구성 | #3 |
