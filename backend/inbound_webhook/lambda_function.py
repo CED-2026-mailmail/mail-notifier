@@ -1,23 +1,48 @@
 """
-메일 알리미 - 인바운드 웹훅 수신 Lambda (1단계: Mailgun 수신 + 서명 검증)
+메일 알리미 - 인바운드 웹훅 수신 Lambda (2단계: 수신 + 서명 검증 + 중요도 판별)
 파일   : backend/inbound_webhook/lambda_function.py
 핸들러 : lambda_function.lambda_handler
+같이 배포할 파일: classifier.py
 """
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
+import re
 import time
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from email.utils import parseaddr
 from urllib.parse import parse_qs
 
+from classifier import CONFIG, IMPORTANT, Mail, Result, classify
+
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 MAILGUN_SIGNING_KEY = os.environ.get("MAILGUN_SIGNING_KEY", "")
 MAX_TIMESTAMP_SKEW = 15 * 60   # 서명 timestamp 허용 오차(초): 오래된 요청 재사용 방지
 GMAIL_FORWARDING_SENDER = "forwarding-noreply@google.com"
+# 발신자 인증: Gmail이 원래 메일을 받을 때 남긴 인증 결과만 믿는다
+REQUIRE_SENDER_AUTH = os.environ.get("REQUIRE_SENDER_AUTH", "true").lower() != "false"
+GMAIL_AUTHSERV_ID = "mx.google.com"
+AUTH_HEADER_NAMES = ("arc-authentication-results", "authentication-results")
+BODY_LIMIT = 20000             # 판별에 쓰는 본문 최대 글자 수
+
+
+def _load_rules():
+    """VIP 목록은 실제 메일 주소라 코드(Git)에 두지 않고 환경변수에서 읽는다.
+    VIP_SENDERS, VIP_DOMAINS: 쉼표로 구분. 3단계에서 DynamoDB Rules 테이블로 바꾼다"""
+    rules = dict(CONFIG)
+    for key, env_name in (("vip_senders", "VIP_SENDERS"), ("vip_domains", "VIP_DOMAINS")):
+        values = {v.strip().lower() for v in os.environ.get(env_name, "").split(",")
+                  if v.strip()}
+        if values:
+            rules[key] = values
+    return rules
+
+
+RULES = _load_rules()
 
 
 def _response(status_code, body):
@@ -96,6 +121,96 @@ def _mask_email(address):
     return local[:2] + "***@" + domain
 
 
+def _header_pairs(fields):
+    """Mailgun message-headers(JSON 문자열: [[이름, 값], ...])를 리스트로 변환"""
+    try:
+        pairs = json.loads(fields.get("message-headers") or "[]")
+        return [(str(name), str(value)) for name, value in pairs]
+    except (ValueError, TypeError):
+        return []
+
+
+def _domain_of(address):
+    return address.rsplit("@", 1)[-1].lower() if "@" in address else ""
+
+
+def _check_sender_auth(pairs, from_domain):
+    """From 주소가 진짜인지 판단. 반환: (통과 여부, 근거)
+    Gmail(mx.google.com)이 남긴 인증 결과에서 dmarc=pass, 또는 From 도메인과
+    같은 도메인의 dkim/spf pass를 찾는다. Mailgun의 SPF 결과는 Gmail 전달 때문에
+    Gmail 서버를 검사한 값이라 쓰지 않는다."""
+    found = False
+    seen = set()
+    for name, value in pairs:
+        lname = name.lower()
+        # 맨 위(Gmail이 마지막에 붙인) 헤더만 믿는다. 아래쪽 같은 이름의 헤더는
+        # 보낸 사람이 원본 메일에 직접 써 넣은 위조일 수 있다
+        if lname not in AUTH_HEADER_NAMES or lname in seen:
+            continue
+        seen.add(lname)
+        v = value.lower()
+        head = [token.strip() for token in v.split(";")[:2]]
+        if GMAIL_AUTHSERV_ID not in head:          # 다른 서버가 쓴 결과는 무시
+            continue
+        found = True
+        m = re.search(r"dmarc=pass[^;]*header\.from=([^\s;]+)", v)
+        if m and m.group(1) == from_domain:
+            return True, "dmarc"
+        m = re.search(r"dkim=pass[^;]*header\.[id]=([^\s;]+)", v)
+        if m:
+            signer = m.group(1).rsplit("@", 1)[-1]
+            if from_domain == signer or from_domain.endswith("." + signer):
+                return True, "dkim"
+        m = re.search(r"spf=pass[^;]*smtp\.mailfrom=([^\s;]+)", v)
+        if m and _domain_of(m.group(1)) == from_domain:
+            return True, "spf"
+    if not found:
+        return (not REQUIRE_SENDER_AUTH), "no-header"
+    return False, "fail"
+
+
+def _spam_score(headers):
+    """Mailgun 스팸 필터(MIME 헤더 표시 모드)가 붙이는 X-Mailgun-Sscore. 없으면 0"""
+    try:
+        return float(headers.get("x-mailgun-sscore", "0"))
+    except ValueError:
+        return 0.0
+
+
+def _message_key(headers, from_addr, subject):
+    """중복 확인용 메일 키(16자). 3단계 DynamoDB 키와 ESP32 messageId로 쓴다"""
+    source = headers.get("message-id") or (from_addr + "|" + subject + "|"
+                                           + headers.get("date", ""))
+    return hashlib.sha256(source.strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _html_to_text(html_text):
+    """HTML만 있는 메일의 본문을 판별용 텍스트로 변환"""
+    text = re.sub(r"(?is)<(script|style).*?</\1>", " ", html_text)
+    text = re.sub(r"(?s)<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _build_mail(fields):
+    """Mailgun 폼 필드 → classifier.Mail. 반환: (Mail, 인증 근거, 헤더 dict)"""
+    pairs = _header_pairs(fields)
+    headers = {}
+    for name, value in pairs:
+        headers.setdefault(name.lower(), value)   # 같은 이름이면 맨 위(최신) 값
+    from_addr = parseaddr(fields.get("from", ""))[1].lower()
+    auth_ok, auth_by = _check_sender_auth(pairs, _domain_of(from_addr))
+    body = fields.get("stripped-text") or fields.get("body-plain", "")
+    if not body.strip() and fields.get("body-html"):
+        body = _html_to_text(fields["body-html"])
+    mail = Mail(sender=from_addr,
+                subject=fields.get("subject", ""),
+                body=body[:BODY_LIMIT],
+                headers=headers,
+                spam_score=_spam_score(headers),
+                auth_ok=auth_ok)
+    return mail, auth_by, headers
+
+
 def lambda_handler(event, context):
     http = event.get("requestContext", {}).get("http", {})
 
@@ -121,25 +236,42 @@ def lambda_handler(event, context):
                           "reason": reason, "sourceIp": http.get("sourceIp")}))
         return _response(403, {"result": "forbidden"})
 
-    # 4) 수신 기록: 본문은 글자 수만, 발신자는 마스킹 (본문·비밀키·event 전체 출력 금지)
+    # 4) 메일 정보 구성 + 중요도 판별
+    #    판별 중 오류가 나도 200을 돌려준다. 200이 아니면 Mailgun이 재전송해 중복 알림이 생긴다
     from_addr = parseaddr(fields.get("from", ""))[1].lower()
     subject = fields.get("subject", "")
-    body_text = fields.get("stripped-text") or fields.get("body-plain", "")
+    try:
+        mail, auth_by, mail_headers = _build_mail(fields)
+        result = classify(mail, RULES)
+    except Exception as exc:
+        print(json.dumps({"level": "ERROR", "msg": "classify error",
+                          "error": type(exc).__name__}))
+        mail, auth_by, mail_headers = None, "error", {}
+        result = Result(IMPORTANT, ["판별 오류, 기본값"], 0)
+
+    # 5) 수신·판별 기록: 본문·제목 내용은 남기지 않는다 (글자 수, 등급, 근거만)
     log = {
         "level": "INFO",
         "msg": "mail received",
         "from": _mask_email(from_addr),
         "subjectLength": len(subject),
-        "bodyChars": len(body_text),
+        "bodyChars": len(mail.body) if mail else 0,
         "hasHtml": bool(fields.get("body-html")),
         "attachmentCount": fields.get("attachment-count", "0"),
         "contentType": content_type.split(";")[0],
+        "importance": result.level,
+        "score": result.score,
+        "reason": result.reason,
+        "auth": auth_by,
+        "spamScore": mail.spam_score if mail else None,
+        "messageKey": _message_key(mail_headers, from_addr, subject),
         "requestId": context.aws_request_id,
     }
-    # Gmail 전달 주소 확인 메일만 제목을 기록 (제목에 확인 코드 포함, Step 6에서 사용)
+    # Gmail 전달 주소 확인 메일만 제목을 기록 (제목에 확인 코드 포함)
     if from_addr == GMAIL_FORWARDING_SENDER:
         log["gmailForwardingSubject"] = subject
     print(json.dumps(log, ensure_ascii=False))
 
-    # 5) 메일 게이트웨이에는 빠르게 2xx 응답 (2xx가 아니면 재전송을 시도함)
-    return _response(200, {"result": "ok", "requestId": context.aws_request_id})
+    # 6) 메일 게이트웨이에는 빠르게 200 응답
+    return _response(200, {"result": "ok", "importance": result.level,
+                           "requestId": context.aws_request_id})
