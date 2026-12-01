@@ -2,7 +2,7 @@
 메일 알리미 - 인바운드 웹훅 수신 Lambda (2단계: 수신 + 서명 검증 + 중요도 판별)
 파일   : backend/inbound_webhook/lambda_function.py
 핸들러 : lambda_function.lambda_handler
-같이 배포할 파일: classifier.py
+같이 배포할 파일: classifier.py, ai_client.py
 """
 import base64
 import hashlib
@@ -17,6 +17,7 @@ from email.policy import default as email_policy
 from email.utils import parseaddr
 from urllib.parse import parse_qs
 
+import ai_client
 from classifier import CONFIG, IMPORTANT, Mail, Result, classify
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
@@ -242,7 +243,8 @@ def lambda_handler(event, context):
     subject = fields.get("subject", "")
     try:
         mail, auth_by, mail_headers = _build_mail(fields)
-        result = classify(mail, RULES)
+        ask_ai = ai_client.ask if ai_client.enabled() else None
+        result = classify(mail, RULES, ask_ai)
     except Exception as exc:
         print(json.dumps({"level": "ERROR", "msg": "classify error",
                           "error": type(exc).__name__}))
