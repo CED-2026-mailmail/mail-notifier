@@ -1,8 +1,8 @@
 """
-메일 알리미 - 인바운드 웹훅 수신 Lambda (3단계: 수신 + 서명 검증 + 판별 + 저장)
+메일 알리미 - 인바운드 웹훅 수신 Lambda (3단계: 수신 + 서명 검증 + 판별 + 저장 + 알림)
 파일   : backend/inbound_webhook/lambda_function.py
 핸들러 : lambda_function.lambda_handler
-같이 배포할 파일: classifier.py, ai_client.py, store.py, rules.py
+같이 배포할 파일: classifier.py, ai_client.py, store.py, rules.py, firebase_client.py
 """
 import base64
 import hashlib
@@ -20,6 +20,7 @@ from email.utils import parseaddr
 from urllib.parse import parse_qs
 
 import ai_client
+import firebase_client
 import rules
 import store
 from classifier import IGNORE, IMPORTANT, Mail, Result, classify
@@ -34,6 +35,8 @@ GMAIL_AUTHSERV_ID = "mx.google.com"
 AUTH_HEADER_NAMES = ("arc-authentication-results", "authentication-results")
 BODY_LIMIT = 20000             # 판별에 쓰는 본문 최대 글자 수
 SENDER_NAME_LIMIT = 8          # OLED에 표시할 발신자 이름 최대 글자 수
+DEVICE_ID = os.environ.get("DEVICE_ID", "flag01")
+NOTIFY_MAX_AGE_SEC = 30 * 60   # 재전송으로 알림을 다시 보낼 때, 이보다 오래된 메일은 알리지 않는다
 
 
 def _response(status_code, body):
@@ -217,6 +220,29 @@ def _now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _age_sec(iso_text):
+    try:
+        then = datetime.fromisoformat(iso_text.replace("Z", "+00:00"))
+    except ValueError:
+        return 0
+    return (datetime.now(timezone.utc) - then).total_seconds()
+
+
+def _notice(message_key, sender_name, level, received_at):
+    """ESP32가 읽는 알림 상태: 중간 보고서의 네 필드 + 수신 시각"""
+    return {"messageId": message_key, "sender": sender_name, "importance": level,
+            "displayText": "", "receivedAt": received_at}
+
+
+def _finish(message_key):
+    """알림까지 끝난 메일을 done으로 표시. 실패해도 알림은 이미 나갔으므로 로그만 남긴다"""
+    try:
+        store.set_status(message_key, store.DONE)
+    except Exception as exc:
+        print(json.dumps({"level": "WARN", "msg": "store error", "step": "finish",
+                          "error": type(exc).__name__, "messageKey": message_key}))
+
+
 def lambda_handler(event, context):
     http = event.get("requestContext", {}).get("http", {})
 
@@ -262,58 +288,82 @@ def lambda_handler(event, context):
         print(json.dumps({"level": "ERROR", "msg": "store error", "step": "begin",
                           "error": type(exc).__name__, "messageKey": message_key}))
         return _response(500, {"result": "retry later"})
-    if state != store.NEW:
+    if state == store.DUPLICATE:
         print(json.dumps({"level": "INFO", "msg": "duplicate", "messageKey": message_key,
                           "status": old.get("status")}))
         return _response(200, {"result": "duplicate"})
 
-    # 6) 중요도 판별. 판별 오류는 important로 처리하고 계속 진행한다
-    try:
-        if mail is None:
-            raise ValueError("mail not built")
-        ask_ai = ai_client.ask if ai_client.enabled() else None
-        result = classify(mail, rules.get_rules(), ask_ai)
-    except Exception as exc:
-        print(json.dumps({"level": "ERROR", "msg": "classify error",
-                          "error": type(exc).__name__}))
-        result = Result(IMPORTANT, ["판별 오류, 기본값"], 0)
-    level = result.level
-    received_at = _now_iso()
-    sender_name = _display_name(from_field, from_addr)
+    if state == store.RETRY_NOTIFY:
+        # 지난번에 Firebase 쓰기만 실패한 메일: 다시 판별하지 않고 저장된 결과로 알림만 보낸다
+        level = old.get("level", IMPORTANT)
+        notice = _notice(message_key, old.get("senderName", ""), level,
+                         old.get("receivedAt", ""))
+        if _age_sec(old.get("receivedAt", "")) > NOTIFY_MAX_AGE_SEC:
+            print(json.dumps({"level": "WARN", "msg": "notify skipped (too old)",
+                              "messageKey": message_key}))
+            _finish(message_key)
+            return _response(200, {"result": "skipped"})
+    else:
+        # 6) 중요도 판별. 판별 오류는 important로 처리하고 계속 진행한다
+        try:
+            if mail is None:
+                raise ValueError("mail not built")
+            ask_ai = ai_client.ask if ai_client.enabled() else None
+            result = classify(mail, rules.get_rules(), ask_ai)
+        except Exception as exc:
+            print(json.dumps({"level": "ERROR", "msg": "classify error",
+                              "error": type(exc).__name__}))
+            result = Result(IMPORTANT, ["판별 오류, 기본값"], 0)
+        level = result.level
+        received_at = _now_iso()
+        sender_name = _display_name(from_field, from_addr)
 
-    # 7) 기록: 로그에는 제목·본문 내용을 남기지 않는다. DynamoDB에는 제목 앞부분만 저장
-    log = {
-        "level": "INFO",
-        "msg": "mail received",
-        "from": _mask_email(from_addr),
-        "subjectLength": len(subject),
-        "bodyChars": len(mail.body) if mail else 0,
-        "hasHtml": bool(fields.get("body-html")),
-        "attachmentCount": fields.get("attachment-count", "0"),
-        "contentType": content_type.split(";")[0],
-        "importance": level,
-        "score": result.score,
-        "reason": result.reason,
-        "auth": auth_by,
-        "spamScore": mail.spam_score if mail else None,
-        "messageKey": message_key,
-        "requestId": context.aws_request_id,
-    }
-    # Gmail 전달 주소 확인 메일만 제목을 기록 (제목에 확인 코드 포함)
-    if from_addr == GMAIL_FORWARDING_SENDER:
-        log["gmailForwardingSubject"] = subject
-    print(json.dumps(log, ensure_ascii=False))
+        # 7) 기록: 로그에는 제목·본문 내용을 남기지 않는다. DynamoDB에는 제목 앞부분만 저장
+        log = {
+            "level": "INFO",
+            "msg": "mail received",
+            "from": _mask_email(from_addr),
+            "subjectLength": len(subject),
+            "bodyChars": len(mail.body) if mail else 0,
+            "hasHtml": bool(fields.get("body-html")),
+            "attachmentCount": fields.get("attachment-count", "0"),
+            "contentType": content_type.split(";")[0],
+            "importance": level,
+            "score": result.score,
+            "reason": result.reason,
+            "auth": auth_by,
+            "spamScore": mail.spam_score if mail else None,
+            "messageKey": message_key,
+            "requestId": context.aws_request_id,
+        }
+        # Gmail 전달 주소 확인 메일만 제목을 기록 (제목에 확인 코드 포함)
+        if from_addr == GMAIL_FORWARDING_SENDER:
+            log["gmailForwardingSubject"] = subject
+        print(json.dumps(log, ensure_ascii=False))
 
-    record = {"sender": from_addr, "senderName": sender_name, "subject": subject,
-              "level": level, "reason": result.reason, "score": result.score,
-              "auth": auth_by, "receivedAt": received_at}
-    try:
-        store.save(message_key, record, store.DONE)
-    except Exception as exc:
-        print(json.dumps({"level": "ERROR", "msg": "store error", "step": "save",
-                          "error": type(exc).__name__, "messageKey": message_key}))
-        return _response(500, {"result": "retry later"})
+        record = {"sender": from_addr, "senderName": sender_name, "subject": subject,
+                  "level": level, "reason": result.reason, "score": result.score,
+                  "auth": auth_by, "receivedAt": received_at}
+        try:
+            store.save(message_key, record,
+                       store.DONE if level == IGNORE else store.NOTIFY_PENDING)
+        except Exception as exc:
+            print(json.dumps({"level": "ERROR", "msg": "store error", "step": "save",
+                              "error": type(exc).__name__, "messageKey": message_key}))
+            return _response(500, {"result": "retry later"})
+        if level == IGNORE:                       # 광고 등: 기록만 하고 알리지 않는다
+            return _response(200, {"result": "ok", "importance": level,
+                                   "requestId": context.aws_request_id})
+        notice = _notice(message_key, sender_name, level, received_at)
 
-    # 8) 메일 게이트웨이에는 빠르게 200 응답
+    # 8) Firebase 알림 상태 갱신. 실패하면 500 → Mailgun 재전송 때 알림만 다시 시도한다
+    if not firebase_client.enabled():
+        print(json.dumps({"level": "WARN", "msg": "firebase disabled",
+                          "messageKey": message_key}))
+        _finish(message_key)
+    elif firebase_client.put("devices/{}/latest".format(DEVICE_ID), notice):
+        _finish(message_key)
+    else:
+        return _response(500, {"result": "notify failed"})
     return _response(200, {"result": "ok", "importance": level,
                            "requestId": context.aws_request_id})
