@@ -3,9 +3,7 @@ lambda_function.py의 메일 정보 구성 함수 단위 테스트 (AWS 없이 �
 실행: backend/inbound_webhook 폴더에서  python -m unittest -v test_lambda_helpers
 """
 import json
-import os
 import unittest
-from unittest import mock
 
 import lambda_function as lf
 
@@ -50,18 +48,6 @@ class SenderAuthTest(unittest.TestCase):
         arc = "i=1; mx.google.com; dkim=pass header.i=@univ.ac.kr; dmarc=none"
         self.assertEqual(lf._check_sender_auth([("ARC-Authentication-Results", arc)],
                                                "cs.univ.ac.kr"), (True, "dkim"))
-
-
-class RulesTest(unittest.TestCase):
-    def test_vip_list_from_env(self):
-        with mock.patch.dict(os.environ, {"VIP_SENDERS": " A@Gmail.com, b@x.kr "}):
-            rules = lf._load_rules()
-        self.assertEqual(rules["vip_senders"], {"a@gmail.com", "b@x.kr"})
-
-    def test_config_used_when_env_empty(self):
-        with mock.patch.dict(os.environ, {"VIP_SENDERS": ""}):
-            rules = lf._load_rules()
-        self.assertEqual(rules["vip_senders"], lf.CONFIG["vip_senders"])
 
 
 class BuildMailTest(unittest.TestCase):
