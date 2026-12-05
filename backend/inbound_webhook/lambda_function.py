@@ -1,8 +1,8 @@
 """
-메일 알리미 - 인바운드 웹훅 수신 Lambda (2단계: 수신 + 서명 검증 + 중요도 판별)
+메일 알리미 - 인바운드 웹훅 수신 Lambda (3단계: 수신 + 서명 검증 + 판별 + 저장)
 파일   : backend/inbound_webhook/lambda_function.py
 핸들러 : lambda_function.lambda_handler
-같이 배포할 파일: classifier.py, ai_client.py
+같이 배포할 파일: classifier.py, ai_client.py, store.py
 """
 import base64
 import hashlib
@@ -12,13 +12,16 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
+from email.header import decode_header, make_header
 from email.parser import BytesParser
 from email.policy import default as email_policy
 from email.utils import parseaddr
 from urllib.parse import parse_qs
 
 import ai_client
-from classifier import CONFIG, IMPORTANT, Mail, Result, classify
+import store
+from classifier import CONFIG, IGNORE, IMPORTANT, Mail, Result, classify
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 MAILGUN_SIGNING_KEY = os.environ.get("MAILGUN_SIGNING_KEY", "")
@@ -29,6 +32,7 @@ REQUIRE_SENDER_AUTH = os.environ.get("REQUIRE_SENDER_AUTH", "true").lower() != "
 GMAIL_AUTHSERV_ID = "mx.google.com"
 AUTH_HEADER_NAMES = ("arc-authentication-results", "authentication-results")
 BODY_LIMIT = 20000             # 판별에 쓰는 본문 최대 글자 수
+SENDER_NAME_LIMIT = 8          # OLED에 표시할 발신자 이름 최대 글자 수
 
 
 def _load_rules():
@@ -212,6 +216,21 @@ def _build_mail(fields):
     return mail, auth_by, headers
 
 
+def _display_name(from_field, from_addr):
+    """From 헤더의 이름 부분. '김교수 <prof@univ.ac.kr>' → 김교수, 이름이 없으면 주소 앞부분"""
+    name = parseaddr(from_field)[0]
+    try:
+        name = str(make_header(decode_header(name)))   # =?UTF-8?B?...?= 형식 해독
+    except Exception:
+        pass
+    name = name.strip().strip('"') or from_addr.split("@")[0]
+    return name[:SENDER_NAME_LIMIT]
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def lambda_handler(event, context):
     http = event.get("requestContext", {}).get("http", {})
 
@@ -237,21 +256,46 @@ def lambda_handler(event, context):
                           "reason": reason, "sourceIp": http.get("sourceIp")}))
         return _response(403, {"result": "forbidden"})
 
-    # 4) 메일 정보 구성 + 중요도 판별
-    #    판별 중 오류가 나도 200을 돌려준다. 200이 아니면 Mailgun이 재전송해 중복 알림이 생긴다
-    from_addr = parseaddr(fields.get("from", ""))[1].lower()
+    # 4) 메일 정보 구성과 메일 키 계산
+    from_field = fields.get("from", "")
+    from_addr = parseaddr(from_field)[1].lower()
     subject = fields.get("subject", "")
     try:
         mail, auth_by, mail_headers = _build_mail(fields)
+    except Exception as exc:
+        print(json.dumps({"level": "ERROR", "msg": "build error",
+                          "error": type(exc).__name__}))
+        mail, auth_by, mail_headers = None, "error", {}
+    message_key = _message_key(mail_headers, from_addr, subject)
+
+    # 5) 중복 확인: 판별·AI 호출보다 먼저 한다 (재전송 때 비용과 알림이 두 번 나가지 않게)
+    #    DB 오류는 500 → Mailgun이 10분쯤 뒤 다시 보낸다
+    try:
+        state, old = store.begin(message_key)
+    except Exception as exc:
+        print(json.dumps({"level": "ERROR", "msg": "store error", "step": "begin",
+                          "error": type(exc).__name__, "messageKey": message_key}))
+        return _response(500, {"result": "retry later"})
+    if state != store.NEW:
+        print(json.dumps({"level": "INFO", "msg": "duplicate", "messageKey": message_key,
+                          "status": old.get("status")}))
+        return _response(200, {"result": "duplicate"})
+
+    # 6) 중요도 판별. 판별 오류는 important로 처리하고 계속 진행한다
+    try:
+        if mail is None:
+            raise ValueError("mail not built")
         ask_ai = ai_client.ask if ai_client.enabled() else None
         result = classify(mail, RULES, ask_ai)
     except Exception as exc:
         print(json.dumps({"level": "ERROR", "msg": "classify error",
                           "error": type(exc).__name__}))
-        mail, auth_by, mail_headers = None, "error", {}
         result = Result(IMPORTANT, ["판별 오류, 기본값"], 0)
+    level = result.level
+    received_at = _now_iso()
+    sender_name = _display_name(from_field, from_addr)
 
-    # 5) 수신·판별 기록: 본문·제목 내용은 남기지 않는다 (글자 수, 등급, 근거만)
+    # 7) 기록: 로그에는 제목·본문 내용을 남기지 않는다. DynamoDB에는 제목 앞부분만 저장
     log = {
         "level": "INFO",
         "msg": "mail received",
@@ -261,12 +305,12 @@ def lambda_handler(event, context):
         "hasHtml": bool(fields.get("body-html")),
         "attachmentCount": fields.get("attachment-count", "0"),
         "contentType": content_type.split(";")[0],
-        "importance": result.level,
+        "importance": level,
         "score": result.score,
         "reason": result.reason,
         "auth": auth_by,
         "spamScore": mail.spam_score if mail else None,
-        "messageKey": _message_key(mail_headers, from_addr, subject),
+        "messageKey": message_key,
         "requestId": context.aws_request_id,
     }
     # Gmail 전달 주소 확인 메일만 제목을 기록 (제목에 확인 코드 포함)
@@ -274,6 +318,16 @@ def lambda_handler(event, context):
         log["gmailForwardingSubject"] = subject
     print(json.dumps(log, ensure_ascii=False))
 
-    # 6) 메일 게이트웨이에는 빠르게 200 응답
-    return _response(200, {"result": "ok", "importance": result.level,
+    record = {"sender": from_addr, "senderName": sender_name, "subject": subject,
+              "level": level, "reason": result.reason, "score": result.score,
+              "auth": auth_by, "receivedAt": received_at}
+    try:
+        store.save(message_key, record, store.DONE)
+    except Exception as exc:
+        print(json.dumps({"level": "ERROR", "msg": "store error", "step": "save",
+                          "error": type(exc).__name__, "messageKey": message_key}))
+        return _response(500, {"result": "retry later"})
+
+    # 8) 메일 게이트웨이에는 빠르게 200 응답
+    return _response(200, {"result": "ok", "importance": level,
                            "requestId": context.aws_request_id})
