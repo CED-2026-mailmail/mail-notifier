@@ -1,0 +1,28 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "devices": {
+      "$deviceId": {
+        ".read": "auth != null && (auth.uid === 'uf0thj7V4SZPbi41HxFZstxfBz02' || auth.uid === '3nDSHdR95GYQ7XH1iJQXLIerMhU2')",
+        "latest": {
+          ".write": "auth != null && auth.uid === 'uf0thj7V4SZPbi41HxFZstxfBz02'",
+          ".validate": "newData.hasChildren(['messageId', 'sender', 'importance', 'displayText', 'receivedAt'])",
+          "messageId": { ".validate": "newData.isString() && newData.val().length === 16" },
+          "sender": { ".validate": "newData.isString() && newData.val().length <= 40" },
+          "importance": { ".validate": "newData.isString() && newData.val().matches(/^(urgent|important|normal)$/)" },
+          "displayText": { ".validate": "newData.isString() && newData.val().length <= 40" },
+          "receivedAt": { ".validate": "newData.isString()" },
+          "$other": { ".validate": false }
+        },
+        "ack": {
+          ".write": "auth != null && auth.uid === '3nDSHdR95GYQ7XH1iJQXLIerMhU2'",
+          ".validate": "newData.hasChildren(['messageId', 'ackedAt'])"
+        },
+        "status": {
+          ".write": "auth != null && auth.uid === '3nDSHdR95GYQ7XH1iJQXLIerMhU2'"
+        }
+      }
+    }
+  }
+}
