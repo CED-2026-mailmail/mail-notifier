@@ -2,7 +2,7 @@
 메일 알리미 - 인바운드 웹훅 수신 Lambda (3단계: 수신 + 서명 검증 + 판별 + 저장)
 파일   : backend/inbound_webhook/lambda_function.py
 핸들러 : lambda_function.lambda_handler
-같이 배포할 파일: classifier.py, ai_client.py, store.py
+같이 배포할 파일: classifier.py, ai_client.py, store.py, rules.py
 """
 import base64
 import hashlib
@@ -20,8 +20,9 @@ from email.utils import parseaddr
 from urllib.parse import parse_qs
 
 import ai_client
+import rules
 import store
-from classifier import CONFIG, IGNORE, IMPORTANT, Mail, Result, classify
+from classifier import IGNORE, IMPORTANT, Mail, Result, classify
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 MAILGUN_SIGNING_KEY = os.environ.get("MAILGUN_SIGNING_KEY", "")
@@ -33,21 +34,6 @@ GMAIL_AUTHSERV_ID = "mx.google.com"
 AUTH_HEADER_NAMES = ("arc-authentication-results", "authentication-results")
 BODY_LIMIT = 20000             # 판별에 쓰는 본문 최대 글자 수
 SENDER_NAME_LIMIT = 8          # OLED에 표시할 발신자 이름 최대 글자 수
-
-
-def _load_rules():
-    """VIP 목록은 실제 메일 주소라 코드(Git)에 두지 않고 환경변수에서 읽는다.
-    VIP_SENDERS, VIP_DOMAINS: 쉼표로 구분. 3단계에서 DynamoDB Rules 테이블로 바꾼다"""
-    rules = dict(CONFIG)
-    for key, env_name in (("vip_senders", "VIP_SENDERS"), ("vip_domains", "VIP_DOMAINS")):
-        values = {v.strip().lower() for v in os.environ.get(env_name, "").split(",")
-                  if v.strip()}
-        if values:
-            rules[key] = values
-    return rules
-
-
-RULES = _load_rules()
 
 
 def _response(status_code, body):
@@ -286,7 +272,7 @@ def lambda_handler(event, context):
         if mail is None:
             raise ValueError("mail not built")
         ask_ai = ai_client.ask if ai_client.enabled() else None
-        result = classify(mail, RULES, ask_ai)
+        result = classify(mail, rules.get_rules(), ask_ai)
     except Exception as exc:
         print(json.dumps({"level": "ERROR", "msg": "classify error",
                           "error": type(exc).__name__}))
